@@ -74,6 +74,13 @@ pub enum CliRequest {
     },
     /// Print a diagnostic snapshot of the app's GPUI and platform state.
     DebugState,
+    OpenBranchDiff {
+        cwd: PathBuf,
+        base: Option<String>,
+        wait: bool,
+        open_behavior: OpenBehavior,
+        env: Option<HashMap<String, String>>,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]

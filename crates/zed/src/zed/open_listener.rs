@@ -13,7 +13,7 @@ use futures::channel::{mpsc, oneshot};
 use futures::future;
 
 use futures::{FutureExt, StreamExt};
-use git_ui::multi_diff_view::MultiDiffView;
+use git_ui::{branch_diff::BranchDiff, multi_diff_view::MultiDiffView};
 use git_ui_core::file_diff_view::FileDiffView;
 use gpui::{App, AsyncApp, Global, TaskExt, WindowHandle};
 use onboarding::FIRST_OPEN;
@@ -608,7 +608,7 @@ pub async fn handle_cli_request(
             diff_all,
             wait,
             wsl,
-            mut open_behavior,
+            open_behavior,
             env,
             user_data_dir: _,
             dev_container,
@@ -645,29 +645,15 @@ pub async fn handle_cli_request(
                 return;
             }
 
-            if open_behavior == cli::OpenBehavior::Default {
-                match resolve_open_behavior(
-                    &paths,
-                    &app_state,
-                    responses.as_ref(),
-                    &mut requests,
-                    cx,
-                )
-                .await
-                {
-                    Some(settings::CliDefaultOpenBehavior::ExistingWindow) => {
-                        open_behavior = cli::OpenBehavior::ExistingWindow;
-                    }
-                    Some(settings::CliDefaultOpenBehavior::NewWindow) => {
-                        open_behavior = cli::OpenBehavior::PreferNewWindow;
-                    }
-                    None => {}
-                }
-            }
-
-            if open_behavior == cli::OpenBehavior::Default {
-                open_behavior = cx.update(|cx| open_behavior_for_default_setting(cx));
-            }
+            let open_behavior = effective_open_behavior(
+                open_behavior,
+                &paths,
+                &app_state,
+                responses.as_ref(),
+                &mut requests,
+                cx,
+            )
+            .await;
 
             cx.update(|cx| cx.activate(true));
 
@@ -687,6 +673,59 @@ pub async fn handle_cli_request(
             .await;
 
             let status = if open_workspace_result.is_err() { 1 } else { 0 };
+            responses.send(CliResponse::Exit { status }).log_err();
+        }
+        CliRequest::OpenBranchDiff {
+            cwd,
+            base,
+            wait,
+            open_behavior,
+            env,
+        } => {
+            let result = async {
+                let root = branch_diff_root(&cwd, app_state.fs.as_ref()).await?;
+                let open_behavior = effective_open_behavior(
+                    open_behavior,
+                    &[root.to_string_lossy().into_owned()],
+                    &app_state,
+                    responses.as_ref(),
+                    &mut requests,
+                    cx,
+                )
+                .await;
+                let options = cx.update(|cx| {
+                    cx.activate(true);
+                    open_options_for_behavior(
+                        open_behavior,
+                        &SerializedWorkspaceLocation::Local,
+                        cx,
+                    )
+                });
+                open_cli_branch_diff(
+                    root,
+                    base,
+                    OpenOptions {
+                        wait,
+                        env,
+                        ..options
+                    },
+                    responses.as_ref(),
+                    app_state,
+                    cx,
+                )
+                .await
+            }
+            .await;
+            let status = if let Err(error) = result {
+                responses
+                    .send(CliResponse::Stderr {
+                        message: format!("{error:#}"),
+                    })
+                    .log_err();
+                1
+            } else {
+                0
+            };
             responses.send(CliResponse::Exit { status }).log_err();
         }
         CliRequest::SetOpenBehavior { .. } => {
@@ -717,6 +756,24 @@ pub async fn handle_cli_request(
 /// Resolves the CLI open behavior when no explicit open behavior flag was given.
 /// May prompt the user interactively on first run.
 ///
+async fn effective_open_behavior(
+    behavior: cli::OpenBehavior,
+    paths: &[String],
+    app_state: &Arc<AppState>,
+    responses: &dyn CliResponseSink,
+    requests: &mut mpsc::UnboundedReceiver<CliRequest>,
+    cx: &mut AsyncApp,
+) -> cli::OpenBehavior {
+    if behavior != cli::OpenBehavior::Default {
+        return behavior;
+    }
+    match resolve_open_behavior(paths, app_state, responses, requests, cx).await {
+        Some(settings::CliDefaultOpenBehavior::ExistingWindow) => cli::OpenBehavior::ExistingWindow,
+        Some(settings::CliDefaultOpenBehavior::NewWindow) => cli::OpenBehavior::PreferNewWindow,
+        None => cx.update(|cx| open_behavior_for_default_setting(cx)),
+    }
+}
+
 /// Returns `Some(behavior)` to override the default, or `None` if no override
 /// is needed (e.g. no existing windows, paths already in a workspace, or the
 /// user has already configured `cli_default_open_behavior` in settings).
@@ -857,6 +914,82 @@ fn open_behavior_for_default_setting(cx: &App) -> cli::OpenBehavior {
         settings::CliDefaultOpenBehavior::ExistingWindow => cli::OpenBehavior::ExistingWindow,
         settings::CliDefaultOpenBehavior::NewWindow => cli::OpenBehavior::PreferNewWindow,
     }
+}
+
+async fn branch_diff_root(cwd: &Path, fs: &dyn Fs) -> Result<PathBuf> {
+    let cwd = fs
+        .canonicalize(cwd)
+        .await
+        .context("Could not resolve the current working directory")?;
+    project::git_store::discover_repository_working_directory(&cwd, fs)
+        .await
+        .with_context(|| format!("No Git repository at {}", cwd.display()))
+}
+
+async fn open_cli_branch_diff(
+    root: PathBuf,
+    base: Option<String>,
+    options: OpenOptions,
+    responses: &dyn CliResponseSink,
+    app_state: Arc<AppState>,
+    cx: &mut AsyncApp,
+) -> Result<()> {
+    let wait = options.wait;
+    let OpenResult {
+        window, workspace, ..
+    } = cx
+        .update(|cx| workspace::open_paths(std::slice::from_ref(&root), app_state, options, cx))
+        .await?;
+    let project = workspace.read_with(cx, |workspace, _| workspace.project().clone());
+    project
+        .read_with(cx, |project, cx| project.wait_for_initial_scan(cx))
+        .await;
+    let repository = project
+        .read_with(cx, |project, cx| {
+            project
+                .git_store()
+                .read(cx)
+                .repositories()
+                .values()
+                .find(|repo| {
+                    repo.read(cx)
+                        .abs_path_to_repo_path(&root)
+                        .is_some_and(|path| path.as_ref().is_empty())
+                })
+                .cloned()
+        })
+        .with_context(|| format!("No Git repository at {}", root.display()))?;
+
+    let release = window
+        .update(cx, |_, window, cx| {
+            window.spawn(cx, async move |cx| {
+                let item = BranchDiff::open_for_repository(
+                    workspace,
+                    repository,
+                    base.map(Into::into),
+                    cx,
+                )
+                .await?;
+                if !wait {
+                    return Ok(None);
+                }
+                let (released_tx, released_rx) = oneshot::channel();
+                let subscription = cx.update(|_, cx| {
+                    item.on_release(
+                        cx,
+                        Box::new(move |_| {
+                            released_tx.send(()).ok();
+                        }),
+                    )
+                })?;
+                anyhow::Ok(Some((released_rx, subscription)))
+            })
+        })?
+        .await?;
+    if let Some((release, _subscription)) = release {
+        wait_for_cli_items(release.map(|_| ()), responses, cx).await;
+    }
+    Ok(())
 }
 
 async fn open_workspaces(
@@ -1098,30 +1231,39 @@ async fn open_local_workspace(
     }
 
     if open_options.wait {
-        let wait = async move {
-            let _subscriptions = subscriptions;
-            let _ = future::try_join_all(item_release_futures).await;
-        }
-        .fuse();
-        futures::pin_mut!(wait);
+        wait_for_cli_items(
+            async move {
+                let _subscriptions = subscriptions;
+                let _ = future::try_join_all(item_release_futures).await;
+            },
+            responses,
+            cx,
+        )
+        .await;
+    }
 
-        let background = cx.background_executor().clone();
-        loop {
-            // Repeatedly check if CLI is still open to avoid wasting resources
-            // waiting for files or workspaces to close.
-            let mut timer = background.timer(Duration::from_secs(1)).fuse();
-            futures::select_biased! {
-                _ = wait => break,
-                _ = timer => {
-                    if responses.send(CliResponse::Ping).is_err() {
-                        break;
-                    }
+    errored
+}
+
+async fn wait_for_cli_items(
+    wait: impl std::future::Future<Output = ()>,
+    responses: &dyn CliResponseSink,
+    cx: &AsyncApp,
+) {
+    let wait = wait.fuse();
+    futures::pin_mut!(wait);
+    let background = cx.background_executor().clone();
+    loop {
+        let mut timer = background.timer(Duration::from_secs(1)).fuse();
+        futures::select_biased! {
+            _ = wait => break,
+            _ = timer => {
+                if responses.send(CliResponse::Ping).is_err() {
+                    break;
                 }
             }
         }
     }
-
-    errored
 }
 
 pub async fn derive_paths_with_position(
@@ -1872,6 +2014,126 @@ mod tests {
                 .to_string()
                 .contains("missing repo query parameter")
         );
+    }
+
+    #[gpui::test]
+    async fn test_cli_branch_diff_from_subdirectory(cx: &mut TestAppContext) {
+        let app_state = init_test(cx);
+        let fs = app_state.fs.as_fake();
+        fs.insert_tree(
+            path!("/root"),
+            json!({
+                "repo": { ".git": {}, "src": {}, "file.txt": "changed" },
+                "outside": {},
+            }),
+        )
+        .await;
+        let dot_git = Path::new(path!("/root/repo/.git"));
+        fs.insert_branches(dot_git, &["feature", "main", "origin/main"]);
+        fs.with_git_state(dot_git, true, |state| {
+            state.default_branch_ref = Some("refs/heads/main".into());
+        })
+        .unwrap();
+
+        let cwd = PathBuf::from(path!("/root/repo/src"));
+        let request = |base, wait| CliRequest::OpenBranchDiff {
+            cwd: cwd.clone(),
+            base,
+            wait,
+            open_behavior: cli::OpenBehavior::ExistingWindow,
+            env: None,
+        };
+        let (responses, reply) = std::sync::mpsc::channel();
+        handle_cli_request(
+            request(None, false),
+            mpsc::unbounded().1,
+            Box::new(SyncResponseSender(responses)),
+            app_state.clone(),
+            &mut cx.to_async(),
+        )
+        .await;
+        assert!(matches!(
+            reply.try_recv().unwrap(),
+            CliResponse::Exit { status: 0 }
+        ));
+
+        assert_eq!(cx.windows().len(), 1);
+        let window = cx.windows()[0].downcast::<MultiWorkspace>().unwrap();
+        window
+            .update(cx, |multi_workspace, _, cx| {
+                let workspace = multi_workspace.workspace().read(cx);
+                assert!(workspace.active_item_as::<BranchDiff>(cx).is_some());
+                let item = workspace.active_item(cx).unwrap();
+                assert_eq!(item.tab_content_text(0, cx).as_ref(), "Changes since main");
+            })
+            .unwrap();
+
+        let (responses, reply) = std::sync::mpsc::channel();
+        handle_cli_request(
+            request(Some("missing".into()), false),
+            mpsc::unbounded().1,
+            Box::new(SyncResponseSender(responses)),
+            app_state.clone(),
+            &mut cx.to_async(),
+        )
+        .await;
+        assert!(
+            matches!(reply.try_recv().unwrap(), CliResponse::Stderr { message }
+            if message.contains("Git branch 'missing' not found"))
+        );
+        assert!(matches!(
+            reply.try_recv().unwrap(),
+            CliResponse::Exit { status: 1 }
+        ));
+
+        assert!(
+            branch_diff_root(Path::new(path!("/root/outside")), fs.as_ref())
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("No Git repository")
+        );
+
+        let (responses, reply) = std::sync::mpsc::channel();
+        let request = request(Some("origin/main".into()), true);
+        let open = cx.spawn(move |mut cx| async move {
+            handle_cli_request(
+                request,
+                mpsc::unbounded().1,
+                Box::new(SyncResponseSender(responses)),
+                app_state,
+                &mut cx,
+            )
+            .await;
+        });
+        cx.background_executor.run_until_parked();
+        assert_eq!(cx.windows().len(), 1);
+        assert!(matches!(
+            reply.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ));
+
+        let close = window
+            .update(cx, |multi_workspace, window, cx| {
+                let workspace = multi_workspace.workspace().read(cx);
+                let item = workspace.active_item(cx).unwrap();
+                assert_eq!(
+                    item.tab_content_text(0, cx).as_ref(),
+                    "Changes since origin/main"
+                );
+                workspace.active_pane().clone().update(cx, |pane, cx| {
+                    pane.close_active_item(&Default::default(), window, cx)
+                })
+            })
+            .unwrap();
+        close.await.unwrap();
+        cx.background_executor.advance_clock(Duration::from_secs(1));
+        open.await;
+        let exit = reply
+            .try_iter()
+            .find(|response| matches!(response, CliResponse::Exit { .. }));
+        assert!(matches!(exit, Some(CliResponse::Exit { status: 0 })));
+        assert_eq!(cx.windows().len(), 1);
     }
 
     #[gpui::test]

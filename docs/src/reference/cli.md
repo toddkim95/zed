@@ -106,6 +106,19 @@ zed --diff file1.txt file2.txt
 zed --diff old.rs new.rs --diff old2.rs new2.rs
 ```
 
+### `--branch-diff [BASE]`
+
+Open the branch diff for the Git repository that contains your current directory.
+`BASE` can be a local branch or a remote-tracking branch. If you omit it, Zed uses
+the same default as the branch diff action in the editor.
+
+```sh
+zed --branch-diff
+zed --branch-diff origin/main
+```
+
+Add `--wait` to keep the CLI running until you close the diff tab.
+
 ### `--foreground`
 
 Run Zed in the foreground, keeping the terminal attached. Useful for debugging:

@@ -84,8 +84,7 @@ impl BranchDiff {
         cx: &mut Context<Workspace>,
     ) {
         telemetry::event!("Git Branch Diff Opened");
-        let project = workspace.project().clone();
-        let Some(intended_repo) = project.read(cx).active_repository(cx) else {
+        let Some(intended_repo) = workspace.project().read(cx).active_repository(cx) else {
             let workspace = cx.entity().downgrade();
             window
                 .spawn(cx, async |_cx| {
@@ -96,45 +95,74 @@ impl BranchDiff {
             return;
         };
 
-        let default_branch = intended_repo.update(cx, |repo, _| repo.default_branch(true));
         let workspace = cx.entity();
         let workspace_weak = workspace.downgrade();
         window
             .spawn(cx, async move |cx| {
-                let base_ref = default_branch.await??;
-                workspace.update_in(cx, |workspace, window, cx| {
-                    let git_store = project.read(cx).git_store().clone();
-                    let Some(base_ref) = base_ref else {
-                        ProjectDiff::deploy_at(workspace, None, window, cx);
-                        return;
-                    };
-                    let branch_diff =
-                        if git_store.read(cx).diff_base() == GitDiffBaseSetting::DefaultBranch {
-                            Some(git_store.update(cx, |git_store, cx| {
-                                git_store.ensure_display_diff(
-                                    intended_repo.clone(),
-                                    base_ref.clone(),
-                                    cx,
-                                )
-                            }))
-                        } else {
-                            None
-                        };
-                    Self::deploy_branch_diff_with_base_ref(
-                        workspace,
-                        project,
-                        intended_repo,
-                        base_ref,
-                        branch_diff,
-                        None,
-                        window,
-                        cx,
-                    );
-                })?;
-
+                Self::open_for_repository(workspace, intended_repo, None, cx).await?;
                 anyhow::Ok(())
             })
             .detach_and_notify_err(workspace_weak, window, cx);
+    }
+
+    pub async fn open_for_repository(
+        workspace: Entity<Workspace>,
+        repository: Entity<Repository>,
+        base: Option<SharedString>,
+        cx: &mut gpui::AsyncWindowContext,
+    ) -> Result<Box<dyn ItemHandle>> {
+        let use_default_base = base.is_none();
+        let base = if let Some(base) = base {
+            let branches = repository
+                .update(cx, |repository, _| repository.branches())
+                .await??;
+            if let Some(error) = branches.error {
+                anyhow::bail!("Could not list branches: {error}");
+            }
+            anyhow::ensure!(
+                branches
+                    .branches
+                    .iter()
+                    .any(|branch| branch.name() == base.as_ref()),
+                "Git branch '{base}' not found"
+            );
+            Some(base)
+        } else {
+            repository
+                .update(cx, |repository, _| repository.default_branch(true))
+                .await??
+        };
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            let Some(base) = base else {
+                repository.update(cx, |repository, cx| repository.set_as_active_repository(cx));
+                ProjectDiff::deploy_at(workspace, None, window, cx);
+                return workspace
+                    .active_item(cx)
+                    .context("Could not open the project diff");
+            };
+            let project = workspace.project().clone();
+            let git_store = project.read(cx).git_store().clone();
+            let branch_diff = if use_default_base
+                && git_store.read(cx).diff_base() == GitDiffBaseSetting::DefaultBranch
+            {
+                Some(git_store.update(cx, |git_store, cx| {
+                    git_store.ensure_display_diff(repository.clone(), base.clone(), cx)
+                }))
+            } else {
+                None
+            };
+            Ok(Box::new(Self::deploy_branch_diff_with_base_ref(
+                workspace,
+                project,
+                repository,
+                base,
+                branch_diff,
+                None,
+                window,
+                cx,
+            )) as Box<dyn ItemHandle>)
+        })?
     }
 
     fn compare_with_branch(
@@ -204,7 +232,7 @@ impl BranchDiff {
         entry: Option<GitStatusEntry>,
         window: &mut Window,
         cx: &mut Context<Workspace>,
-    ) {
+    ) -> Entity<Self> {
         let existing = workspace.items_of_type::<Self>(cx).find(|item| {
             let item = item.read(cx);
             matches!(
@@ -224,7 +252,7 @@ impl BranchDiff {
                     branch_diff.move_to_entry(entry, window, cx);
                 });
             }
-            return;
+            return existing;
         }
 
         let workspace_handle = cx.entity();
@@ -245,6 +273,7 @@ impl BranchDiff {
                 branch_diff.move_to_entry(entry, window, cx);
             });
         }
+        branch_diff
     }
 
     #[cfg(any(test, feature = "test-support"))]

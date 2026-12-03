@@ -142,6 +142,12 @@ struct Args {
     /// When directories are provided, recurses into them and shows all changed files in a single multi-diff view.
     #[arg(long, action = clap::ArgAction::Append, num_args = 2, value_names = ["OLD_PATH", "NEW_PATH"], value_hint = clap::ValueHint::AnyPath)]
     diff: Vec<String>,
+    /// Open the branch diff for the current Git repository.
+    /// Omit BASE to use the same comparison base as Zed's branch diff action.
+    #[arg(long, value_name = "BASE", num_args = 0..=1,
+        conflicts_with_all = ["diff", "paths_with_position", "dev_container", "debug_state"])]
+    #[cfg_attr(target_os = "windows", arg(conflicts_with = "wsl"))]
+    branch_diff: Option<Option<String>>,
     /// Generate shell completions for Zed
     #[arg(long, value_names = ["SHELL"])]
     completions: Option<Shell>,
@@ -279,6 +285,22 @@ mod tests {
                 SanitizedPath::new(Path::new(&$right))
             )
         };
+    }
+
+    #[test]
+    fn test_branch_diff_args() {
+        assert_eq!(
+            Args::try_parse_from(["zed", "--branch-diff"])
+                .unwrap()
+                .branch_diff,
+            Some(None)
+        );
+        let args = Args::try_parse_from(["zed", "--wait", "--new", "--branch-diff", "origin/main"])
+            .unwrap();
+        assert_eq!(args.branch_diff, Some(Some("origin/main".into())));
+        assert!(args.wait && args.new);
+        assert!(Args::try_parse_from(["zed", "--branch-diff", "--diff", "a", "b"]).is_err());
+        assert!(Args::try_parse_from(["zed", "--branch-diff", "base", "path"]).is_err());
     }
 
     fn cwd() -> PathBuf {
@@ -663,6 +685,14 @@ fn run() -> Result<()> {
         .build_global()
         .unwrap();
 
+    let branch_diff = args
+        .branch_diff
+        .map(|base| {
+            let cwd =
+                env::current_dir().context("Could not determine the current working directory")?;
+            anyhow::Ok((cwd, base))
+        })
+        .transpose()?;
     let sender: JoinHandle<anyhow::Result<()>> = thread::Builder::new()
         .name("CliReceiver".to_string())
         .spawn({
@@ -677,25 +707,33 @@ fn run() -> Result<()> {
                 #[cfg(not(target_os = "windows"))]
                 let wsl = None;
 
-                let open_request = CliRequest::Open {
-                    paths,
-                    urls,
-                    diff_paths,
-                    diff_all: diff_all_mode,
-                    wsl,
-                    wait: args.wait,
-                    open_behavior,
-                    env,
-                    user_data_dir: user_data_dir_for_thread,
-                    dev_container: args.dev_container,
-                    cwd: env::current_dir().ok(),
-                };
-
-                tx.send(if args.debug_state {
+                let expects_branch_diff = branch_diff.is_some();
+                let request = if args.debug_state {
                     CliRequest::DebugState
+                } else if let Some((cwd, base)) = branch_diff {
+                    CliRequest::OpenBranchDiff {
+                        cwd,
+                        base,
+                        wait: args.wait,
+                        open_behavior,
+                        env,
+                    }
                 } else {
-                    open_request
-                })?;
+                    CliRequest::Open {
+                        paths,
+                        urls,
+                        diff_paths,
+                        diff_all: diff_all_mode,
+                        wsl,
+                        wait: args.wait,
+                        open_behavior,
+                        env,
+                        user_data_dir: user_data_dir_for_thread,
+                        dev_container: args.dev_container,
+                        cwd: env::current_dir().ok(),
+                    }
+                };
+                tx.send(request)?;
 
                 while let Ok(response) = rx.recv() {
                     match response {
@@ -714,6 +752,10 @@ fn run() -> Result<()> {
                     }
                 }
 
+                anyhow::ensure!(
+                    !expects_branch_diff,
+                    "Zed disconnected before responding to --branch-diff"
+                );
                 Ok(())
             }
         })

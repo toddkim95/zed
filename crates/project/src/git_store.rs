@@ -11153,6 +11153,18 @@ pub fn delta_checkout_short_name(
     (!name.is_empty()).then(|| name.into())
 }
 
+pub async fn discover_repository_working_directory(path: &Path, fs: &dyn Fs) -> Option<PathBuf> {
+    for ancestor in path.ancestors() {
+        if worktree::discover_confirmed_root_repo_metadata(ancestor, fs)
+            .await
+            .is_some()
+        {
+            return Some(ancestor.to_path_buf());
+        }
+    }
+    None
+}
+
 pub async fn discover_root_repository_group_path(
     folder_path: &Path,
     fs: &dyn Fs,

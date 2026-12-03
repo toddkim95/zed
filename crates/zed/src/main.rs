@@ -1124,7 +1124,9 @@ impl StartupRequest {
     fn open_in_new_window(&mut self) {
         match self {
             Self::Cli {
-                request: cli::CliRequest::Open { open_behavior, .. },
+                request:
+                    cli::CliRequest::Open { open_behavior, .. }
+                    | cli::CliRequest::OpenBranchDiff { open_behavior, .. },
                 ..
             } => *open_behavior = cli::OpenBehavior::AlwaysNew,
             Self::Cli { .. } => {}
@@ -1173,6 +1175,23 @@ impl RequestedPaths {
     }
 
     fn of_cli_request(request: &cli::CliRequest, cx: &App) -> Option<Self> {
+        if let cli::CliRequest::OpenBranchDiff {
+            cwd,
+            wait,
+            open_behavior,
+            env,
+            ..
+        } = request
+        {
+            return (!wait).then(|| Self {
+                paths: vec![cwd.to_string_lossy().into_owned()],
+                reuses_windows: env.is_none()
+                    && matches!(
+                        open_behavior,
+                        cli::OpenBehavior::Default | cli::OpenBehavior::ExistingWindow
+                    ),
+            });
+        }
         let cli::CliRequest::Open {
             urls,
             paths,
